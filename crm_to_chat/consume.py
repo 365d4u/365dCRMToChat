@@ -6,7 +6,7 @@ import threading
 import time
 from datetime import datetime
 
-from .contracts import parse_customer_avatar_event, parse_event
+from .contracts import parse_customer_avatar_event, parse_event, parse_message_status_event
 from .errors import ContractError
 from .writer import ChatWriter
 from .environment import mysql_config
@@ -16,6 +16,8 @@ QUEUE = '365dCRMToChat.snapshot.v1'
 DLQ = QUEUE + '.invalid'
 CUSTOMER_AVATAR_ROUTE = 'crm.customer.avatar.v1'
 CUSTOMER_AVATAR_QUEUE = '365dCRMToChat.avatar.v1'
+MESSAGE_STATUS_ROUTE = 'crm.message.status.v1'
+MESSAGE_STATUS_QUEUE = '365dCRMToChat.status.v1'
 # Keep a small transport window without adding concurrent database writers.
 PREFETCH_COUNT = 8
 IO_WAIT_SECONDS = 0.25
@@ -33,13 +35,15 @@ def close(resource):
             pass
 
 
-def receive_with(writer, workspace_ids, role, *, customer_avatar_events=False):
+def receive_with(writer, workspace_ids, role, *, customer_avatar_events=False, message_status_events=False):
     def receive(channel, method, properties, body):
         started = time.monotonic()
-        is_avatar = customer_avatar_events and getattr(method, 'routing_key', None) == CUSTOMER_AVATAR_ROUTE
+        route = getattr(method, 'routing_key', None)
         try:
-            if is_avatar:
+            if customer_avatar_events and route == CUSTOMER_AVATAR_ROUTE:
                 event = parse_customer_avatar_event(body)
+            elif message_status_events and route == MESSAGE_STATUS_ROUTE:
+                event = parse_message_status_event(body)
             else:
                 event = parse_event(body)
             if event.workspace_id not in workspace_ids:
@@ -58,7 +62,7 @@ def receive_with(writer, workspace_ids, role, *, customer_avatar_events=False):
         acked = time.monotonic()
         emitted = datetime.fromisoformat(event.data['emittedAt'].replace('Z', '+00:00')).timestamp()
         print(json.dumps({'event': 'projected', 'source': role, 'result': result,
-            'eventType': 'customer.avatar.updated' if is_avatar else 'message.snapshot',
+            'eventType': event.data['eventType'],
             'parseMs': round((parsed - started) * 1000, 3),
             'writeMs': round((committed - parsed) * 1000, 3),
             'ackMs': round((acked - committed) * 1000, 3),
@@ -68,7 +72,8 @@ def receive_with(writer, workspace_ids, role, *, customer_avatar_events=False):
     return receive
 
 
-def subscribe(rabbit, writer, workspace_ids, exchange, role, *, customer_avatar_events=False):
+def subscribe(rabbit, writer, workspace_ids, exchange, role, *, customer_avatar_events=False,
+              message_status_events=False):
     channel = rabbit.channel()
     channel.exchange_declare(exchange=exchange, passive=True)
     channel.queue_declare(queue=DLQ, durable=True)
@@ -87,13 +92,23 @@ def subscribe(rabbit, writer, workspace_ids, exchange, role, *, customer_avatar_
         channel.basic_consume(queue=CUSTOMER_AVATAR_QUEUE,
             on_message_callback=receive_with(writer, workspace_ids, role, customer_avatar_events=True),
             auto_ack=False)
+    if message_status_events:
+        status_dlq = MESSAGE_STATUS_QUEUE + '.invalid'
+        channel.queue_declare(queue=status_dlq, durable=True)
+        channel.queue_declare(queue=MESSAGE_STATUS_QUEUE, durable=True,
+            arguments={'x-dead-letter-exchange': '', 'x-dead-letter-routing-key': status_dlq})
+        channel.queue_bind(queue=MESSAGE_STATUS_QUEUE, exchange=exchange, routing_key=MESSAGE_STATUS_ROUTE)
+        channel.basic_consume(queue=MESSAGE_STATUS_QUEUE,
+            on_message_callback=receive_with(writer, workspace_ids, role, message_status_events=True),
+            auto_ack=False)
     print(json.dumps({'event': 'ready', 'source': role, 'queue': QUEUE,
         'avatarQueue': CUSTOMER_AVATAR_QUEUE if customer_avatar_events else None,
+        'statusQueue': MESSAGE_STATUS_QUEUE if message_status_events else None,
         'prefetch': PREFETCH_COUNT, 'writers': 1}), flush=True)
 
 
 def run(connection_factory, amqp_url, exchange='365d.realtime.v1', workspace_ids=('1',), *,
-        instance_id='', stop=None, customer_avatar_events=False,
+        instance_id='', stop=None, customer_avatar_events=False, message_status_events=False,
         rabbit_connect=connect_broker, clock=time.monotonic):
     sources = brokers(amqp_url, instance_id)
     stop = threading.Event() if stop is None else stop
@@ -106,7 +121,13 @@ def run(connection_factory, amqp_url, exchange='365d.realtime.v1', workspace_ids
                 with database.cursor() as cursor:
                     cursor.execute('SELECT workspace_id,customer_id,revision,avatar_url FROM crm_customer_avatar LIMIT 0')
                 database.rollback()
-            writer = ChatWriter(database, customer_avatar_events=customer_avatar_events)
+            if message_status_events:
+                with database.cursor() as cursor:
+                    cursor.execute('SELECT workspace_id,message_id,revision,base_revision,status,message_updated_at '
+                                   'FROM crm_message_status LIMIT 0')
+                database.rollback()
+            writer = ChatWriter(database, customer_avatar_events=customer_avatar_events,
+                                message_status_events=message_status_events)
             while not stop.is_set():
                 # Pump the source before a bounded reconnect attempt.
                 # Callbacks share one thread, writer and database session.
@@ -137,7 +158,8 @@ def run(connection_factory, amqp_url, exchange='365d.realtime.v1', workspace_ids
                     try:
                         rabbit = rabbit_connect(state['source'])
                         subscribe(rabbit, writer, workspace_ids, exchange, state['source'].role,
-                                  customer_avatar_events=customer_avatar_events)
+                                  customer_avatar_events=customer_avatar_events,
+                                  message_status_events=message_status_events)
                         state['connection'] = rabbit
                     except ProjectionFailure:
                         close(rabbit)
@@ -169,7 +191,8 @@ def main():
     if not scopes or any(not x.isascii() or not x.isdigit() or int(x) <= 0 for x in scopes):
         raise SystemExit('CRM_TO_CHAT_WORKSPACE_IDS must explicitly list allowed workspaces')
     options = dict(instance_id=os.environ.get('CRM_TO_CHAT_AMQP_INSTANCE_ID', ''),
-                   customer_avatar_events=os.environ.get('CRM_TO_CHAT_CUSTOMER_AVATAR_EVENTS') == 'true')
+                   customer_avatar_events=os.environ.get('CRM_TO_CHAT_CUSTOMER_AVATAR_EVENTS') == 'true',
+                   message_status_events=os.environ.get('CRM_TO_CHAT_MESSAGE_STATUS_EVENTS') == 'true')
     amqp_url = os.environ['CRM_TO_CHAT_AMQP_URL']
     brokers(amqp_url, options['instance_id'])
     import pymysql

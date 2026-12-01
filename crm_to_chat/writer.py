@@ -2,7 +2,7 @@
 import html
 import json
 from datetime import datetime, timedelta, timezone
-from .contracts import CustomerAvatarEvent
+from .contracts import CustomerAvatarEvent, MessageStatusEvent
 from .errors import ContractError
 
 
@@ -41,9 +41,10 @@ def row_values(event):
 
 
 class ChatWriter:
-    def __init__(self, connection, *, customer_avatar_events=False):
+    def __init__(self, connection, *, customer_avatar_events=False, message_status_events=False):
         self.connection = connection
         self.customer_avatar_events = customer_avatar_events
+        self.message_status_events = message_status_events
 
     def apply(self, event):
         c = self.connection
@@ -62,6 +63,10 @@ class ChatWriter:
                     if not self.customer_avatar_events:
                         raise ContractError('unsupported_event_type')
                     outcome = self.apply_customer_avatar(q, event)
+                elif isinstance(event, MessageStatusEvent):
+                    if not self.message_status_events:
+                        raise ContractError('unsupported_event_type')
+                    outcome = self.apply_message_status(q, event)
                 else:
                     outcome = self.apply_snapshot(q, event)
                 q.execute('INSERT INTO crm_event_receipt (workspace_id,event_id,event_hash) VALUES (%s,%s,%s)',
@@ -107,6 +112,17 @@ class ChatWriter:
             if previous['snapshot_hash'] != values['snapshot_hash']:
                 raise ContractError('revision_conflict')
             return 'unchanged'
+        if self.message_status_events:
+            status = self.pending_status(q, event.workspace_id, event.message_id)
+            if status:
+                if event.revision >= status['revision']:
+                    q.execute('DELETE FROM crm_message_status WHERE workspace_id=%s AND message_id=%s',
+                              (event.workspace_id, event.message_id))
+                elif event.revision == status['base_revision'] and not values['deleted']:
+                    attributes = json.loads(values['content_attribute'])
+                    attributes['crm']['status'] = status['status']
+                    values['content_attribute'] = json.dumps(attributes, ensure_ascii=False)
+                    values['update_date'] = status['message_updated_at']
         columns = list(values)
         q.execute('INSERT INTO crm_contact_response (' + ','.join(columns) + ') VALUES ('
                   + ','.join(['%s'] * len(columns)) + ') ON DUPLICATE KEY UPDATE '
@@ -118,6 +134,43 @@ class ChatWriter:
         for conversation in sorted(affected):
             if conversation.startswith('crm_') and not conversation.startswith('crm_unlinked_'):
                 self.refresh_summary(q, conversation)
+        return 'applied'
+
+    @staticmethod
+    def pending_status(q, workspace, message):
+        q.execute('SELECT revision,base_revision,status,message_updated_at FROM crm_message_status '
+                  'WHERE workspace_id=%s AND message_id=%s FOR UPDATE', (workspace, message))
+        return q.fetchone()
+
+    def apply_message_status(self, q, event):
+        keys = (event.workspace_id, event.message_id)
+        q.execute('SELECT workspace_id,revision,deleted,content_attribute FROM crm_contact_response '
+                  'WHERE msg_id=%s FOR UPDATE', (event.message_id,))
+        message = q.fetchone()
+        if message and str(message['workspace_id']) != event.workspace_id:
+            raise ContractError('message_workspace_conflict')
+        if message and message['revision'] >= event.revision:
+            return 'stale'
+        previous = self.pending_status(q, *keys)
+        if previous and previous['revision'] >= event.revision:
+            return 'stale'
+        status = event.data['status']
+        updated_at = site_time(event.data['updatedAt'])
+        values = (event.revision, event.base_revision, status, updated_at, *keys)
+        if previous:
+            q.execute('UPDATE crm_message_status SET revision=%s,base_revision=%s,status=%s,message_updated_at=%s '
+                      'WHERE workspace_id=%s AND message_id=%s', values)
+        else:
+            q.execute('INSERT INTO crm_message_status (revision,base_revision,status,message_updated_at,workspace_id,message_id) '
+                      'VALUES (%s,%s,%s,%s,%s,%s)', values)
+        # An out-of-order delta waits for its full snapshot without blocking the queue.
+        if message is None or message['revision'] != event.base_revision or message['deleted']:
+            return 'deferred'
+        attributes = json.loads(message['content_attribute'])
+        attributes['crm']['status'] = status
+        q.execute('UPDATE crm_contact_response SET content_attribute=%s,update_date=%s '
+                  'WHERE workspace_id=%s AND msg_id=%s',
+                  (json.dumps(attributes, ensure_ascii=False), updated_at, *keys))
         return 'applied'
 
     def refresh_summary(self, q, conversation):

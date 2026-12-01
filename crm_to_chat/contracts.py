@@ -107,6 +107,45 @@ class CustomerAvatarEvent:
         return digest(self.data)
 
 
+@dataclass(frozen=True)
+class MessageStatusEvent:
+    event_id: str
+    workspace_id: str
+    message_id: str
+    revision: int
+    base_revision: int
+    data: dict
+
+    @property
+    def fingerprint(self):
+        return digest(self.data)
+
+
+def parse_message_status_event(body: bytes) -> MessageStatusEvent:
+    fields = {"schemaVersion", "eventType", "eventId", "workspaceId", "messageId",
+              "revision", "baseRevision", "emittedAt", "updatedAt", "status"}
+    data = object_fields(decode_json(body, 4096), fields, fields)
+    if type(data["schemaVersion"]) is not int or data["schemaVersion"] != 1:
+        raise ContractError("unsupported_schema_version")
+    if data["eventType"] != "message.status.updated":
+        raise ContractError("unsupported_event_type")
+    workspace = db_id(data["workspaceId"])
+    message = db_id(data["messageId"])
+    revision = db_id(data["revision"])
+    base = db_id(data["baseRevision"])
+    if int(base) >= int(revision):
+        raise ContractError("invalid_base_revision")
+    event_id = f"crm-msgsite-status:{workspace}:{message}:{revision}"
+    if data["eventId"] != event_id:
+        raise ContractError("invalid_event_id")
+    status = string(data["status"], 64)
+    if not status:
+        raise ContractError("invalid_string")
+    canonical = dict(data, emittedAt=instant(data["emittedAt"]),
+                     updatedAt=instant(data["updatedAt"]))
+    return MessageStatusEvent(event_id, workspace, message, int(revision), int(base), canonical)
+
+
 def parse_customer_avatar_event(body: bytes) -> CustomerAvatarEvent:
     fields = {"schemaVersion", "eventType", "eventId", "workspaceId", "customerId",
               "revision", "emittedAt", "avatarUrl"}

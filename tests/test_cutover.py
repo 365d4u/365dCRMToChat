@@ -1,5 +1,6 @@
 import ast
 import importlib.util
+from itertools import permutations
 import json
 import re
 import sqlite3
@@ -7,8 +8,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
-from crm_to_chat.consume import CUSTOMER_AVATAR_ROUTE, receive_with
-from crm_to_chat.contracts import parse_customer_avatar_event, parse_event, projection
+from crm_to_chat.consume import CUSTOMER_AVATAR_ROUTE, MESSAGE_STATUS_ROUTE, receive_with
+from crm_to_chat.contracts import parse_customer_avatar_event, parse_event, parse_message_status_event, projection
 from crm_to_chat.errors import ContractError
 from crm_to_chat.writer import ChatWriter, row_values
 from helpers import encoded, fixture
@@ -40,6 +41,8 @@ class Connection:
             'CREATE TABLE crm_event_receipt(workspace_id TEXT,event_id TEXT,event_hash TEXT,PRIMARY KEY(workspace_id,event_id));'
             'CREATE TABLE crm_customer_avatar(workspace_id TEXT,customer_id TEXT,revision INTEGER,avatar_url TEXT,'
             'PRIMARY KEY(workspace_id,customer_id));'
+            'CREATE TABLE crm_message_status(workspace_id TEXT,message_id TEXT,revision INTEGER,base_revision INTEGER,'
+            'status TEXT,message_updated_at TEXT,PRIMARY KEY(workspace_id,message_id));'
             'CREATE TABLE chatwoot_conversation_update(conversation_id TEXT PRIMARY KEY,msg_count INT,table_id INT,last_role INT,'
             'last_contact_response_id INT,income_name TEXT,customer_avatar TEXT,outgo_name TEXT,contact_id TEXT,inbox_name TEXT,'
             'msg_source_type INT,msg_source_name TEXT,start_time TEXT,update_date TEXT,no_need_reply INT DEFAULT 0);')
@@ -54,6 +57,13 @@ def avatar_fixture(revision="1", url="https://example.test/avatar?token=current"
             "eventId": f"crm-msgsite-avatar:{workspace}:3001:{revision}", "workspaceId": workspace,
             "customerId": "3001", "revision": revision, "avatarUrl": url,
             "emittedAt": "2026-10-10T11:00:00Z"}
+
+
+def status_fixture(revision="2", base="1", status="delivered", workspace="1"):
+    return {"schemaVersion": 1, "eventType": "message.status.updated",
+            "eventId": f"crm-msgsite-status:{workspace}:1001:{revision}", "workspaceId": workspace,
+            "messageId": "1001", "revision": revision, "baseRevision": base, "status": status,
+            "updatedAt": "2026-10-10T11:00:00Z", "emittedAt": "2026-10-10T11:00:01Z"}
 
 
 class CutoverTests(unittest.TestCase):
@@ -151,6 +161,61 @@ class CutoverTests(unittest.TestCase):
         channel.basic_ack.assert_called_once_with(delivery_tag=12)
         receive(channel, method, None, encoded(avatar_fixture(workspace='2')))
         channel.basic_nack.assert_called_once_with(delivery_tag=12, requeue=False)
+
+    def test_status_updates_converge_with_the_base_snapshot_in_any_delivery_order(self):
+        snapshot = parse_event(encoded(fixture()))
+        delivered = parse_message_status_event(encoded(status_fixture()))
+        read = parse_message_status_event(encoded(status_fixture("3", status="read")))
+        for order in permutations([snapshot, delivered, read]):
+            with self.subTest(order=[event.revision for event in order]):
+                c = Connection()
+                writer = ChatWriter(c, message_status_events=True)
+                for event in order:
+                    writer.apply(event)
+                latest = dict(c.db.execute('SELECT * FROM crm_contact_response').fetchone())
+                self.assertEqual(json.loads(latest['content_attribute'])['crm']['status'], 'read')
+                self.assertEqual(latest['update_date'], '2026-10-10 19:00:00')
+                self.assertEqual(latest['revision'], snapshot.revision)
+                self.assertEqual(latest['snapshot_hash'], snapshot.message_fingerprint)
+                self.assertEqual(latest['content'], row_values(snapshot)['content'])
+                self.assertEqual(latest['attachment'], row_values(snapshot)['attachment'])
+                self.assertEqual(writer.apply(read), 'duplicate')
+                c.db.close()
+
+    def test_later_full_snapshot_supersedes_a_status_and_preserves_the_tombstone(self):
+        c = Connection()
+        writer = ChatWriter(c, message_status_events=True)
+        writer.apply(parse_event(encoded(fixture())))
+        pending = parse_message_status_event(encoded(status_fixture("4", base="3")))
+        self.assertEqual(writer.apply(pending), 'deferred')
+        replacement = fixture(event_id='replacement', revision='5')
+        replacement['message'].update(deleted=True, text=None, attachments=[], status='sent')
+        writer.apply(parse_event(encoded(replacement)))
+        self.assertEqual(c.db.execute('SELECT COUNT(*) FROM crm_message_status').fetchone()[0], 0)
+        self.assertEqual(c.db.execute('SELECT deleted FROM crm_contact_response').fetchone()[0], 1)
+        self.assertEqual(writer.apply(parse_message_status_event(encoded(status_fixture()))), 'stale')
+        self.assertEqual(writer.apply(pending), 'duplicate')
+
+    def test_status_ack_waits_for_durable_deferred_state_and_rejects_another_workspace(self):
+        c = Connection()
+        writer = ChatWriter(c, message_status_events=True)
+        channel = Mock()
+        method = SimpleNamespace(routing_key=MESSAGE_STATUS_ROUTE, delivery_tag=12)
+        receive = receive_with(writer, ('1', '2'), 'primary', message_status_events=True)
+        channel.basic_ack.side_effect = lambda **_: self.assertFalse(c.db.in_transaction)
+        receive(channel, method, None, encoded(status_fixture()))
+        self.assertEqual(c.db.execute('SELECT COUNT(*) FROM crm_message_status').fetchone()[0], 1)
+        self.assertEqual(c.db.execute('SELECT COUNT(*) FROM crm_contact_response').fetchone()[0], 0)
+        writer.apply(parse_event(encoded(fixture())))
+        receive(channel, method, None, encoded(status_fixture(workspace='2')))
+        channel.basic_ack.assert_called_once_with(delivery_tag=12)
+        channel.basic_nack.assert_called_once_with(delivery_tag=12, requeue=False)
+
+    def test_status_event_requires_a_monotonic_base_and_uses_the_canonical_id(self):
+        with self.assertRaisesRegex(ContractError, 'invalid_base_revision'):
+            parse_message_status_event(encoded(status_fixture(base="2")))
+        with self.assertRaisesRegex(ContractError, 'invalid_event_id'):
+            parse_message_status_event(encoded(dict(status_fixture(), eventId='different')))
 
     def test_old_consumer_no_chat_db_calls_but_followup_and_forward_remain(self):
         path=Path(r'E:\PycharmProjects\respond_webhook\respond_to_msgsite\service\queue_handle.py')

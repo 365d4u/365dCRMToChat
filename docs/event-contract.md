@@ -53,3 +53,11 @@ SQLite 仅用于预览，临时队列仅用于观察；正式写入入口为 `cr
 `customer.avatar.updated` 使用 `crm.customer.avatar.v1`，绑定到独立持久队列 `365dCRMToChat.avatar.v1`，异常事件进入该队列的 `.invalid`。两个队列由同一个连接、线程和事务写入器处理。载荷含 `schemaVersion=1`、`eventType`、`eventId`、`workspaceId`、`customerId`、`revision`、`emittedAt` 和可为空的 `avatarUrl`。事件 ID 格式为 `crm-msgsite-avatar:<workspaceId>:<customerId>:<revision>`。同一工作区和客户只保留最新头像及版本。事件可先于消息到达，老快照与重投不会覆盖新头像，更新时间和人工分组状态沿用会话摘要。
 
 先应用 `migrations/chat_db_customer_avatar.sql`，再启用消费者的 `CRM_TO_CHAT_CUSTOMER_AVATAR_EVENTS` 并核验新绑定，最后启用 CRM 端发布。生产切换前核对既有工作区范围。停用时先停 CRM 新发布，等已发布头像事件处理完，再停用消费者的头像投影。若停用期间继续使用旧资料同步，重新启用前需以当前 CRM 资料核对已保存的头像状态。
+
+## 单独同步投递状态
+
+`message.status.updated` 使用 `crm.message.status.v1`，绑定独立持久队列 `365dCRMToChat.status.v1`。无效事件进入其 `.invalid` 队列。仍由同一个进程串行写入。载荷包含 `schemaVersion=1`、`eventType`、`eventId`、`workspaceId`、`messageId`、`revision`、`baseRevision`、`updatedAt`、`emittedAt` 和 `status`。事件 ID 为 `crm-msgsite-status:<workspaceId>:<messageId>:<revision>`。
+
+`baseRevision` 指同一消息的完整快照版本。状态可先于快照到达，消费者把最新状态和回执一起提交后再确认投递。同版本完整快照到达时应用状态，更高版本的完整快照可替代旧状态。状态更新只写状态和消息更新时间。新消息、正文、附件、归属、删除和显式恢复依然使用完整快照。
+
+先应用 `migrations/chat_db_message_status.sql`，再启用消息站的 `CRM_TO_CHAT_MESSAGE_STATUS_EVENTS` 并核验绑定、工作区和收发延迟，最后启用 CRM 的 `message_status_events_enabled`。回退时先关闭 CRM 发布开关，待状态队列、异常队列和已提交的暂存状态收敛后再停用新版消费者。以工作区和消息 ID 核对已暂存的状态均已收到对应的非删除快照，或已被较新完整快照替代。需要恢复时发送更高版本的完整快照，保留现有状态和回执。
